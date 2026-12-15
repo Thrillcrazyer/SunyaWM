@@ -77,16 +77,6 @@ With an oracle horizon hint, Buddha WM reaches 92.5% against 81.4% for Fu's LeWA
 
 ## Installation
 
-**Tested environment.** All experiments in the paper were run on the following setup:
-
-| Component | Version |
-|---|---|
-| OS | Ubuntu 22.04 |
-| GPU | 2× NVIDIA L40S (48 GB each) |
-| CPU / RAM | Intel Xeon Gold 6426Y (64 threads) / 512 GB |
-| Python | 3.11 |
-| PyTorch | 2.15 with CUDA 13.2 |
-
 
 ```bash
 git clone https://github.com/Thrillcrazyer/BuddhaWM.git
