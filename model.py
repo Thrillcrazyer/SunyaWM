@@ -1,20 +1,9 @@
-"""BuddhaWM: Siamese JEPA (ViT-Tiny + SIGReg) + Mamba-3 RoPE Parallel Masked World-Action Diffusion.
+"""SunyaWM jointly predicts states and actions with masked rectified flow.
 
-Architecture:
-    1. Siamese Vision Encoder (ViT-Tiny scratch + 2-layer BN MLP Projector, exact LeWM backbone)
-       maps each frame o_t -> latent W_t in R^{192} (CLS token), regularized to N(0, I) by SIGReg.
-    2. Joint 2-Row Parallel Grid, flattened into one DiT sequence of length L = 2T:  x = [ W_t | A_t ]
-           Row W: [W_0, ..., W_{T-1}]   (~ N(0, I) via SIGReg)
-           Row A: [A_0, ..., A_{T-1}]   (each in R^{10}, ~ N(0, I) via StandardScaler)
-    3. Masked Joint Rectified Flow Denoiser (Bidirectional AdaLN-Zero DiT):
-       - Visible tokens: clean x_1 with per-token timestep t = 1.0 + visible_emb
-       - Masked tokens:  noisy x_t = t * x_1 + (1 - t) * eps with timestep t + masked_emb
-       - Predicts velocity v = x_1 - eps in parallel for ALL masked W and A tokens.
-    4. Mamba-3-style RoPE (no additive position embeddings). q/k are rotated by
-           theta_l = pos_l * freq           (static temporal; A_t sits at t + 0.5)
-                   + Phi_l                  (cumulative action phase, sum_{s<t} t_a,s * Proj(LN(a_s)))
-                   + dd_phase(h_l)          (per-layer data-dependent phase, zero-init)
-       so each action block rotates the latent state forward like a complex-valued SSM transition.
+A shared vision encoder maps each frame to a state token. The transformer
+processes T states followed by T standardized action blocks. Visible tokens
+stay clean while masked tokens move from noise to data. Rotary phases combine
+time, cumulative action increments, and a learned per-layer adjustment.
 
 Einops axis names: b = batch, t = time slot (T), d = feature, h = attention head,
 r = rotary frequency pair (head_dim / 2), l = sequence position (2T), p = SIGReg direction, n = CF knot.
@@ -35,7 +24,7 @@ from einops import einsum, pack, rearrange, repeat, unpack
 from config import MODEL_NAME, ModelConfig
 
 
-# ============================================================================ SIGReg
+# SIGReg
 
 def _trapezoid_weights(knots: int, step: float) -> torch.Tensor:
     """Trapezoid quadrature weights on a uniform grid: [step/2, step, ..., step, step/2]."""
@@ -69,7 +58,7 @@ def _epps_pulley(y: torch.Tensor, freqs: torch.Tensor, target_cf: torch.Tensor, 
 
 
 class SIGReg(nn.Module):
-    """Sketch Isotropic Gaussian Regularizer (exact LeWM formulation).
+    """Sketched isotropic Gaussian regularization.
 
     For random unit directions a_p, tests y_p = <a_p, z> ~ N(0, 1) with the Epps-Pulley CF distance
     integrated over w in [0, 3] with weight exp(-w^2/2) (doubled to cover w in [-3, 3]).
@@ -93,7 +82,7 @@ class SIGReg(nn.Module):
 
 
 
-# ============================================================================ DiT components
+# DiT components
 
 
 class SinusoidalTimestepEmbedder(nn.Module):
@@ -118,7 +107,7 @@ class SinusoidalTimestepEmbedder(nn.Module):
         freqs = torch.exp(
             -math.log(10000.0) * torch.arange(half, device=t.device, dtype=torch.float32) / half
         )
-        # Keep outer product in fp32 (torch.einsum downcasts to bf16 under autocast, scrambling cos/sin phases!)
+        # Compute phases in float32 to preserve precision under autocast.
         args = t_flat.unsqueeze(-1) * freqs.unsqueeze(0)
         emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
         (out,) = unpack(self.mlp(emb), ps, "* d")
@@ -218,11 +207,11 @@ class DiTBlock(nn.Module):
         return x
 
 
-# ============================================================================ BuddhaWM
+# SunyaWM
 
 
-class BuddhaWM(nn.Module):
-    """BuddhaWM: End-to-End Siamese JEPA + Mamba-3 RoPE Parallel Masked World-Action Rectified Flow Model."""
+class SunyaWM(nn.Module):
+    """Encode frames and predict state and action velocities on a shared temporal grid."""
 
     model_name = MODEL_NAME
 
@@ -232,7 +221,7 @@ class BuddhaWM(nn.Module):
         d = cfg.d_model
         T = cfg.num_steps
 
-        # 1. Siamese Vision Encoder + Projector (exact LeWM backbone)
+        # 1. Shared vision encoder and projector
         self.encoder = spt.backbone.utils.vit_hf(
             cfg.vit_size,
             patch_size=cfg.patch_size,
@@ -291,7 +280,7 @@ class BuddhaWM(nn.Module):
             "img_std", rearrange(torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32), "c -> 1 c 1 1"), persistent=False
         )
 
-    # ------------------------------------------------------------------ encoder
+    # encoder
 
     def normalize_pixels(self, pixels: torch.Tensor) -> torch.Tensor:
         """(..., 3, H, W) uint8 or float -> ImageNet-standardized float."""
@@ -308,14 +297,13 @@ class BuddhaWM(nn.Module):
         frames, ps = pack([pixels], "* c h w")
         S = self.cfg.img_size
         if frames.shape[-2:] != (S, S):
-            # Low-res datasets (e.g. OGBench Visual AntMaze, 64x64) are upsampled on-GPU. Identical to the eval
-            # path's torchvision Resize (bilinear, antialias, applied after Normalize), so train/eval match exactly.
+            # Match evaluation preprocessing by resizing after normalization.
             frames = F.interpolate(frames, size=(S, S), mode="bilinear", align_corners=False, antialias=True)
         cls_tok = self.encoder(frames, interpolate_pos_encoding=True).last_hidden_state[:, 0]  # (n, c)
         (emb,) = unpack(self.projector(cls_tok), ps, "* d")
         return emb
 
-    # ------------------------------------------------------------------ denoiser
+    # denoiser
 
     def _rope_phase(self, a_feat: torch.Tensor, t_a: torch.Tensor, T: int) -> torch.Tensor:
         """Static temporal RoPE + Mamba-3 cumulative action-driven phase, shape (B, H, 2T, r).
@@ -383,12 +371,12 @@ class BuddhaWM(nn.Module):
         x_w, x_a = x.split([T, T], dim=1)
         return self.w_out(x_w), self.a_out(x_a)
 
-    # ------------------------------------------------------------------ training
+    # training
 
     def forward(
         self,
         pixels: torch.Tensor,         # (B, T, 3, 224, 224) uint8 or normalized float
-        actions: torch.Tensor,        # (B, T, 10) standardized actions
+        actions: torch.Tensor,        # (B, T, D_a) standardized action blocks
         w_mask: torch.Tensor,         # (B, T) bool
         a_mask: torch.Tensor,         # (B, T) bool
         prob_t_zero: float = 0.15,
@@ -431,7 +419,7 @@ class BuddhaWM(nn.Module):
             "t_flow": t_flow,
         }
 
-    # ------------------------------------------------------------------ sampling
+    # sampling
 
     def sample_inpaint(
         self,
@@ -442,7 +430,7 @@ class BuddhaWM(nn.Module):
         num_steps: int = 10,
         eps_w: Optional[torch.Tensor] = None,
         eps_a: Optional[torch.Tensor] = None,
-        t_start: float = 0.0,          # >0 enables SDEdit-style warm-start / iterative refinement!
+        t_start: float = 0.0,          # Start above zero to refine an initial guess.
         w_init_guess: Optional[torch.Tensor] = None,
         a_init_guess: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -489,9 +477,9 @@ class BuddhaWM(nn.Module):
         w_mask: torch.Tensor,          # (B, T) bool
         a_mask: torch.Tensor,          # (B, T) bool
         num_steps: int = 12,
-        lag: float = 0.15,             # Temporal lag between block k and block k+1 (Diffusion Forcing pyramid!)
+        lag: float = 0.15,             # Delay between consecutive blocks
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Diffusion-Forcing AR Pyramid Schedule: front blocks denoise ahead of back blocks!
+        """Denoise earlier blocks first with a staggered flow schedule.
         At global progress u in [0, 1 + (T-1)*lag], block k has local time t_k = clip(u - k*lag, 0, 1).
         """
         B, T, _ = w_cond.shape
@@ -527,7 +515,7 @@ class BuddhaWM(nn.Module):
         eps_w: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Given initial visible latent(s) W_0..W_{C-1} and candidate actions A_0..A_{T-1},
-        predict future World latents W_C..W_{T-1} in parallel using the exact same model!
+        predict future states W_C..W_{T-1} in parallel.
         """
         B, C, D_w = w_init.shape
         T = self.cfg.num_steps
@@ -541,7 +529,7 @@ class BuddhaWM(nn.Module):
         a_mask = torch.zeros((B, T), dtype=torch.bool, device=device)
 
         if eps_w is None:
-            # Deterministic on-manifold Gaussian noise (same across candidates for fair comparison!)
+            # Use the same initial noise for each candidate to make costs comparable.
             g = torch.Generator(device=device).manual_seed(0)
             eps_w = repeat(
                 torch.randn((T, D_w), generator=g, device=device, dtype=dtype), "t d -> b t d", b=B
@@ -559,16 +547,13 @@ def count_parameters(model: nn.Module) -> Dict[str, int]:
     return {"total": total, "encoder_and_proj": enc, "joint_dit": total - enc}
 
 
-# ============================================================================ checkpoint I/O
+# checkpoint I/O
 
-def is_buddhawm_config(model_cfg: dict) -> bool:
-    """True if a saved model config is structurally BuddhaWM.
-
-    Checkpoints that predate the ablation switches did not save them; a missing `dit_rope_mode` means the
-    legacy no-RoPE JEPA-WAM, so it is NOT BuddhaWM.
-    """
+def is_sunyawm_config(model_cfg: dict, *, has_action_phase: bool = False) -> bool:
+    """Infer missing RoPE metadata from weights while respecting explicit ablation flags."""
+    default_mode = "mamba3_rope" if has_action_phase else "none"
     return (
-        model_cfg.get("dit_rope_mode", "none") == "mamba3_rope"
+        model_cfg.get("dit_rope_mode", default_mode) == "mamba3_rope"
         and model_cfg.get("action_phase_gate", True)
         and model_cfg.get("num_spatial_tokens", 1) == 1
         and not model_cfg.get("use_ema_teacher", False)
@@ -580,14 +565,17 @@ def model_config_from_dict(model_cfg: dict) -> ModelConfig:
     return ModelConfig(**{k: v for k, v in model_cfg.items() if k in known})
 
 
-def load_buddhawm_checkpoint(ckpt_path: str, use_ema: bool = True, device: str = "cuda"):
-    """Load a BuddhaWM checkpoint -> (model, action_mean, action_std, raw_ckpt)."""
+def load_sunyawm_checkpoint(ckpt_path: str, use_ema: bool = True, device: str = "cuda"):
+    """Load a SunyaWM checkpoint -> (model, action_mean, action_std, raw_ckpt)."""
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     saved = ck["config"]["model"]
-    if not (ck.get("model_name") == MODEL_NAME or is_buddhawm_config(saved)):
-        raise ValueError(f"Unsupported checkpoint config for BuddhaWM: {ckpt_path}")
-    model = BuddhaWM(model_config_from_dict(saved))
     sd = ck["ema_state_dict"] if (use_ema and "ema_state_dict" in ck) else ck["model_state_dict"]
+    # Earlier releases saved the action phase weights without a RoPE mode flag.
+    if ck.get("model_name") != MODEL_NAME and not is_sunyawm_config(
+        saved, has_action_phase="action_phase_proj.weight" in sd
+    ):
+        raise ValueError(f"Unsupported checkpoint config for SunyaWM: {ckpt_path}")
+    model = SunyaWM(model_config_from_dict(saved))
     model.load_state_dict(sd, strict=True)
     model = model.to(device).eval()
     model.requires_grad_(False)

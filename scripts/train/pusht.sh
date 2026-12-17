@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Train Buddha WM on PushT (40k steps, global batch 256, T=6).
+# Train SunyaWM on PushT (40k steps, global batch 256, T=6).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -23,7 +23,7 @@ fi
 
 CMD=(
     train.py
-    --run_name "${RUN_NAME:-buddhawm_pusht_bs256_s40000}"
+    --run_name "${RUN_NAME:-sunyawm_pusht_bs256_s40000}"
     --task pusht
     --max_steps 40000
     --batch_size 128

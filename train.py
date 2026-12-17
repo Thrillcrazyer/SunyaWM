@@ -1,4 +1,4 @@
-"""Multi-GPU DDP trainer for BuddhaWM (Siamese JEPA + SIGReg + Mamba-3 RoPE Joint Masked World-Action Flow Matching)."""
+"""Train SunyaWM on one GPU or with distributed data parallelism."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from torch.utils.data import DataLoader
 
 from config import MODEL_NAME, TASK_SPECS, TrainConfig
 from dataset import build_joint_dataset, build_task_episode_splits, compute_task_action_stats
-from model import BuddhaWM, SIGReg, count_parameters
+from model import SunyaWM, SIGReg, count_parameters
 import wandb_utils as wb
 
 
@@ -51,15 +51,15 @@ def update_ema(ema_model: nn.Module, model: nn.Module, decay: float) -> None:
 
 
 @torch.no_grad()
-def calibrate_bn(model: BuddhaWM, loader: DataLoader, device: torch.device, num_batches: int = 15, precision: str = "bf16") -> None:
+def calibrate_bn(model: SunyaWM, loader: DataLoader, device: torch.device, num_batches: int = 15, precision: str = "bf16") -> None:
     """Refresh BatchNorm1d running_mean/running_var on the EMA model weights before eval/saving."""
-    # Reset BN running stats and accumulate exact stats over `num_batches` training batches
+    # Recompute running statistics from training batches.
     bns = [m for m in model.modules() if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.SyncBatchNorm))]
     if not bns:
         return
     for m in bns:
         m.reset_running_stats()
-        m.momentum = None  # Exact cumulative moving average
+        m.momentum = None  # Cumulative average over batches
     model.train()
     amp_dtype = torch.bfloat16 if precision == "bf16" else torch.float16
     it = iter(loader)
@@ -107,7 +107,7 @@ def compute_loss_and_metrics(
     else:
         action_loss = v_a_pred.sum() * 0.0
 
-    # SIGReg: each time slot's batch of frame latents is tested against N(0, I) (exact LeWM)
+    # Test each time slot against N(0, I) across the batch.
     if cfg.sigreg_weight > 0.0:
         w_gathered = torch.cat(dist_fn.all_gather(w_clean.float()), dim=0) if is_ddp else w_clean.float()
         sigreg_loss = sigreg(rearrange(w_gathered, "b t d -> t b d"))
@@ -127,7 +127,7 @@ def compute_loss_and_metrics(
         w_n = F.normalize(w_f[:, 0], dim=-1)
         rand_cos = float((w_n * torch.roll(w_n, 1, dims=0)).sum(dim=-1).mean().item())
 
-        # Estimated clean action MAE in raw PushT units on masked action slots
+        # Report masked action error in the original environment units.
         a_est = out["a_x1_est"].float()
         a_gt = out["a_clean"].float()
         std_rep = repeat(action_std, "c -> 1 1 (f c)", f=cfg.model.frameskip)
@@ -156,7 +156,7 @@ def compute_loss_and_metrics(
 
 @torch.no_grad()
 def evaluate_validation(
-    model: BuddhaWM,
+    model: SunyaWM,
     val_loaders: Dict[str, DataLoader],
     action_std: torch.Tensor,
     cfg: TrainConfig,
@@ -242,8 +242,8 @@ def get_lr(step: int, cfg: TrainConfig, resume_step: int = 0, resume_warmup: int
 
 def save_checkpoint(
     path: Path,
-    raw_model: BuddhaWM,
-    ema_model: BuddhaWM,
+    raw_model: SunyaWM,
+    ema_model: SunyaWM,
     optimizer: torch.optim.Optimizer,
     action_mean: np.ndarray,
     action_std: np.ndarray,
@@ -271,8 +271,8 @@ def save_checkpoint(
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Train BuddhaWM (Siamese JEPA + SIGReg + Mamba-3 RoPE Masked Joint Diffusion)")
-    p.add_argument("--run_name", type=str, default="buddhawm_pusht_20k")
+    p = argparse.ArgumentParser(description="Train SunyaWM with masked rectified flow")
+    p.add_argument("--run_name", type=str, default=TrainConfig.run_name)
     p.add_argument("--task", type=str, default="pusht", choices=list(TASK_SPECS.keys()))
     p.add_argument("--max_steps", type=int, default=20000)
     p.add_argument("--batch_size", type=int, default=64)
@@ -322,7 +322,7 @@ def main():
     cfg.data.num_steps = args.num_steps
     cfg.model.num_steps = args.num_steps
     cfg.model.raw_action_dim = TASK_SPECS[args.task]["raw_action_dim"]
-    # Env steps per W token (= per action block); recorded in the checkpoint config for load_buddhawm_checkpoint
+    # Store the action block length so evaluation can reconstruct the same grid.
     cfg.model.frameskip = cfg.data.frameskip = TASK_SPECS[args.task].get("frameskip", 5)
     cfg.model.world_dim = args.world_dim
     cfg.model.proj_hidden_dim = args.proj_hidden_dim
@@ -381,11 +381,11 @@ def main():
 
     if is_main:
         print(
-            f"[BuddhaWM:{cfg.data.task}] Split: train_eps={len(train_eps)}, val_eps={len(val_eps)} "
+            f"[SunyaWM:{cfg.data.task}] Split: train_eps={len(train_eps)}, val_eps={len(val_eps)} "
             f"(excludes {len(lewm_eval_eps)} eval episodes -> ZERO LEAKAGE!)"
         )
         print(
-            f"[BuddhaWM:{cfg.data.task}] world_size={world_size}, per_gpu_bs={cfg.batch_size}, "
+            f"[SunyaWM:{cfg.data.task}] world_size={world_size}, per_gpu_bs={cfg.batch_size}, "
             f"global_bs={cfg.batch_size * world_size}, max_steps={cfg.max_steps}, lr={cfg.lr}, "
             f"act_dim={cfg.model.raw_action_dim}, frameskip={cfg.model.frameskip}"
         )
@@ -420,12 +420,12 @@ def main():
                 num_workers=val_workers, pin_memory=True, persistent_workers=True,
             )
 
-    raw_model = BuddhaWM(cfg.model).to(device)
+    raw_model = SunyaWM(cfg.model).to(device)
     if is_ddp:
         raw_model = nn.SyncBatchNorm.convert_sync_batchnorm(raw_model)
 
     # EMA model keeps plain BatchNorm1d so rank-0 calibration & single-GPU eval work without DDP process group
-    ema_model = BuddhaWM(cfg.model).to(device).eval()
+    ema_model = SunyaWM(cfg.model).to(device).eval()
     ema_model.load_state_dict(raw_model.state_dict(), strict=True)
     for p in ema_model.parameters():
         p.requires_grad_(False)
@@ -435,7 +435,7 @@ def main():
     if is_main:
         pc = count_parameters(raw_model)
         print(
-            f"[BuddhaWM] Params: total={pc['total']/1e6:.2f}M "
+            f"[SunyaWM] Params: total={pc['total']/1e6:.2f}M "
             f"(encoder+proj={pc['encoder_and_proj']/1e6:.2f}M, joint_dit={pc['joint_dit']/1e6:.2f}M)"
         )
         wb.summary({f"params/{k}": v for k, v in pc.items()})
@@ -469,7 +469,7 @@ def main():
             start_step = int(ck["step"])
             best_score = float(ck.get("best_score", float("inf")))
         if is_main:
-            print(f"[BuddhaWM] Resumed from {args.resume} (start_step={start_step}, reset_step={args.reset_step})")
+            print(f"[SunyaWM] Resumed from {args.resume} (start_step={start_step}, reset_step={args.reset_step})")
 
     model: nn.Module = (
         DDP(raw_model, device_ids=[local_rank], find_unused_parameters=False)
@@ -513,7 +513,7 @@ def main():
         grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip).item())
         optimizer.step()
 
-        # Ramp EMA decay from 0.9 -> cfg.ema_decay during early steps
+        # Increase EMA decay until it reaches the configured cap.
         cur_ema = min(cfg.ema_decay, (1.0 + step) / (10.0 + step))
         update_ema(ema_model, raw_model, cur_ema)
 

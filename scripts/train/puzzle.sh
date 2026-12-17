@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Train Buddha WM on OGBench Puzzle 3x3 (40k steps, global batch 256, T=6).
+# Train SunyaWM on OGBench Puzzle 3x3 (40k steps, global batch 256, T=6).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -23,7 +23,7 @@ fi
 
 CMD=(
     train.py
-    --run_name "${RUN_NAME:-buddhawm_puzzle_bs256_s40000}"
+    --run_name "${RUN_NAME:-sunyawm_puzzle_bs256_s40000}"
     --task puzzle
     --max_steps 40000
     --batch_size 128

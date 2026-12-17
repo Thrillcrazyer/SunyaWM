@@ -1,10 +1,10 @@
-"""Configuration dataclasses for BuddhaWM (Mamba-3 RoPE Masked Joint World-Action Diffusion with SIGReg)."""
+"""Model, dataset, and training settings for SunyaWM."""
 
 import os
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-MODEL_NAME = "BuddhaWM"
+MODEL_NAME = "SunyaWM"
 
 REPO_ROOT = Path(__file__).resolve().parent
 _DEFAULT_SWM_HOME = Path("/workspace/swm_home") if Path("/workspace/swm_home").exists() else (Path.home() / ".stable-wm")
@@ -26,7 +26,7 @@ def _resolve_pusht_h5() -> str:
 
 @dataclass
 class ModelConfig:
-    # Siamese Vision Encoder (exact LeWM ViT-Tiny scratch backbone)
+    # Shared vision encoder trained from scratch
     vit_size: str = "tiny"
     patch_size: int = 14
     img_size: int = 224
@@ -35,7 +35,7 @@ class ModelConfig:
     proj_hidden_dim: int = 2048
 
     # Temporal grid: T world tokens [W_0..W_{T-1}] + T action blocks [A_0..A_{T-1}]
-    # With frameskip=5 and T=6: W_0 -> A_0 -> W_1 -> ... -> A_4 -> W_5 spans 25 env steps (exact LeWM horizon)
+    # The first T-1 action blocks span (T-1) * frameskip environment steps.
     num_steps: int = 6
     frameskip: int = 5
     raw_action_dim: int = 2
@@ -49,7 +49,7 @@ class ModelConfig:
     # Mamba-3-style temporal + action-driven cumulative RoPE base frequency
     rope_base: float = 100.0
 
-    # SIGReg (exact LeWM kwargs)
+    # SIGReg projection and quadrature settings
     sigreg_knots: int = 17
     sigreg_num_proj: int = 1024
 
@@ -59,7 +59,7 @@ class ModelConfig:
 
     @property
     def action_block_dim(self) -> int:
-        return self.frameskip * self.raw_action_dim  # 10
+        return self.frameskip * self.raw_action_dim
 
 
 TASK_SPECS = {
@@ -112,30 +112,30 @@ class DataConfig:
     num_steps: int = 6
     frameskip: int = 5
 
-    # Zero-leakage episode split (excludes all 50 LeWM seed=42 eval episodes + 450 val episodes)
+    # Validation includes the evaluation episodes held out from training.
     seed: int = 3072
     lewm_eval_seed: int = 42
     lewm_eval_num: int = 50
     lewm_goal_offset: int = 25
     extra_val_episodes: int = 450
 
-    # Masking ("빵꾸 뚫기") mixture probabilities
-    prob_goal_inpaint: float = 0.30   # W_0 + W_goal visible, rest W & A masked (planning!)
-    prob_forward: float = 0.25        # W_0..W_c + all A visible, future W masked (forward dynamics!)
-    prob_inverse: float = 0.15        # All W visible, all A masked (inverse dynamics!)
-    prob_random_holes: float = 0.30   # Arbitrary holes across BOTH W and A rows!
+    # Masking mode probabilities
+    prob_goal_inpaint: float = 0.30   # Only the initial and goal states are visible.
+    prob_forward: float = 0.25        # Show a state prefix and all actions.
+    prob_inverse: float = 0.15        # Show all states and mask all actions.
+    prob_random_holes: float = 0.30   # Mask random state and action slots.
 
-    # Within goal_inpaint, fraction that uses goal-clamped variable horizon to slot W_{T-1}
+    # Fraction of goal examples that repeat the goal state through the final slot.
     prob_clamped_goal: float = 0.50
 
 
 @dataclass
 class TrainConfig:
-    run_name: str = "buddhawm_pusht_15k"
+    run_name: str = "sunyawm_pusht_20k"
     output_dir: str = str(REPO_ROOT / "runs")
     seed: int = 3072
 
-    batch_size: int = 64  # Per GPU (2 GPUs -> global batch 128, exact LeWM!)
+    batch_size: int = 64  # Batch size per GPU
     num_workers: int = 6
     max_steps: int = 20000
     warmup_steps: int = 1000
@@ -149,8 +149,8 @@ class TrainConfig:
     # Loss weights
     world_loss_weight: float = 1.0
     action_loss_weight: float = 1.0
-    sigreg_weight: float = 0.09  # Exact LeWM SIGReg weight!
-    prob_t_zero: float = 0.15    # Extra mass at t=0 for sharp 1-step & initial velocity
+    sigreg_weight: float = 0.09
+    prob_t_zero: float = 0.15    # Probability of sampling pure noise at t=0.
 
     # Logging & checkpointing
     log_every: int = 100

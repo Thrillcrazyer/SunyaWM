@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Evaluate Buddha WM across all seven paper benchmark settings.
+# Evaluate SunyaWM across all seven paper benchmark settings.
 # Usage:
 #   bash scripts/eval_all.sh
 #   TASKS="pusht tworoom_25 tworoom_100" bash scripts/eval_all.sh
@@ -11,7 +11,7 @@ TASKS="${TASKS:-pusht tworoom_25 tworoom_100 reacher cube puzzle drawer}"
 
 for task in ${TASKS}; do
     echo "============================================================"
-    echo "Evaluating Buddha WM: ${task}"
+    echo "Evaluating SunyaWM: ${task}"
     echo "============================================================"
     bash "${SCRIPT_DIR}/eval/${task}.sh" "$@"
 done

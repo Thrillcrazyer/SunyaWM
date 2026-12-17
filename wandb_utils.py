@@ -1,12 +1,7 @@
-"""Thin, fail-safe Weights & Biases wrapper shared by every BuddhaWM experiment script.
+"""Optional Weights & Biases logging for SunyaWM.
 
-Design goals:
-  * Never crash an experiment because of W&B (missing package, no login, network down -> warn & continue).
-  * Auto mode: online if an API key is available, otherwise offline (sync later with `wandb sync <dir>`).
-  * Only rank 0 logs under DDP (pass `enabled=is_main`).
-  * Same CLI flags in every script via `add_wandb_args(parser)`.
-
-Environment overrides (standard W&B vars are respected): WANDB_PROJECT, WANDB_ENTITY, WANDB_MODE, WANDB_DIR.
+Auto mode logs offline when no API key is available. In distributed runs,
+pass enabled=is_main to initialize logging on rank zero only.
 """
 
 from __future__ import annotations
@@ -24,7 +19,7 @@ try:
 except Exception:  # pragma: no cover - wandb optional
     wandb = None
 
-DEFAULT_PROJECT = "buddha-wm"
+DEFAULT_PROJECT = "sunya-wm"
 DEFAULT_WANDB_DIR = str(Path(__file__).resolve().parent / "wandb_logs")
 
 _run = None

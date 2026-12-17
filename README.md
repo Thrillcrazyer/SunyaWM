@@ -1,39 +1,39 @@
 <div align="center">
 
-<h1>Buddha WM: <br> Dissolving Platonic Forms into Co-Arising State–Action Flow</h1>
+<h1>SunyaWM: <br> Dissolving Platonic Forms into Co-Arising State–Action Flow</h1>
 
 [Taekhyun Park](https://thrillcrazyer.github.io)<sup>1</sup>, [Minseop Kim](https://scholar.google.com/citations?user=ycx-lMoAAAAJ&hl=ko)<sup>2</sup>, [Sunghyun Sim](https://wdslab.github.io/)<sup>3</sup>, [Hyerim Bae](https://pnubaelab.github.io/)<sup>2†</sup>
 
 <sup>1</sup>Department of Data Science, Pusan National University &nbsp; <sup>2</sup>Department of Industrial Engineering, Pusan National University &nbsp; <sup>3</sup>Department of AI Convergence Engineering, Changwon National University &nbsp; <sup>†</sup>Corresponding author
 
 [![Paper](https://img.shields.io/badge/Paper-arXiv-red)](https://arxiv.org/abs/2605.11011)
-[![Project Page](https://img.shields.io/badge/Project-Page-1f6feb)](https://thrillcrazyer.github.io/BuddhaWM)
-[![Huggingface](https://img.shields.io/badge/HuggingFace-Model-orange?logo=huggingface)](https://huggingface.co/Thrillcrazyer/BuddhaWM)
+[![Project Page](https://img.shields.io/badge/Project-Page-1f6feb)](https://thrillcrazyer.github.io/SunyaWM)
+[![Huggingface](https://img.shields.io/badge/HuggingFace-Model-orange?logo=huggingface)](https://huggingface.co/Thrillcrazyer/SunyaWM)
 
 </div>
 
-Official implementation of **Buddha WM**. Rollout videos, interactive figures, and full results are on the [project page](https://thrillcrazyer.github.io/BuddhaWM).
+Official implementation of **SunyaWM**. Rollout videos, interactive figures, and full results are on the [project page](https://thrillcrazyer.github.io/SunyaWM).
 
 ---
 
 ## Overview
 
-Visual world models often assume a *Platonic* premise: recovering an action-independent state suffices for control, so static metrics such as effective rank and linear decodability should track planning success. We instead find a **Rank–Control Paradox**: on Reacher, LeWM decodes kinematics almost perfectly and has 8× higher effective rank, yet trails Buddha WM in zero-hint control.
+Visual world models often assume a *Platonic* premise: recovering an action-independent state suffices for control, so static metrics such as effective rank and linear decodability should track planning success. We instead find a **Rank–Control Paradox**: on Reacher, LeWM decodes kinematics almost perfectly and has 8× higher effective rank, yet trails SunyaWM in zero-hint control.
 
 <p align="center">
-  <img src="assets/platonic_vs_buddha.png" alt="Platonic WM: state first, action later. Buddha WM: states and actions co-arise." width="92%">
+  <img src="assets/platonic_vs_sunya.png" alt="Platonic WM: state first, action later. SunyaWM: states and actions co-arise." width="92%">
 </p>
 
-**Buddha WM** is an end-to-end relational world-action model trained from raw pixels. It plans by completing a trajectory, not by searching over one.
+**SunyaWM** is an end-to-end relational world-action model trained from raw pixels. It plans by completing a trajectory, not by searching over one.
 
 <p align="center">
-  <img src="assets/three_ways_to_plan.png" alt="Same two images, three ways to plan: LeWM searches with CEM, Fu's LeWAM backpropagates with a horizon hint, Buddha WM solves one joint completion." width="92%">
+  <img src="assets/three_ways_to_plan.png" alt="Same two images, three ways to plan: LeWM searches with CEM, Fu's LeWAM backpropagates with a horizon hint, SunyaWM solves one joint completion." width="92%">
 </p>
 
 The design follows two ideas from Madhyamaka philosophy, each mapped to one component:
 
 <p align="center">
-  <img src="https://thrillcrazyer.github.io/images/BuddhaWM/fig1_teaser_buddha.jpg" alt="Emptiness and dependent origination, the conceptual basis of Buddha WM" width="62%">
+  <img src="https://thrillcrazyer.github.io/images/SunyaWM/concepts.png" alt="Emptiness and dependent origination, the conceptual basis of SunyaWM" width="62%">
 </p>
 
 - **Emptiness (*śūnyatā*) → SIGReg.** A Siamese ViT-Tiny encodes each frame into one 192-d token, regularized toward an isotropic Gaussian. Actions are standardized to the same scale.
@@ -42,7 +42,7 @@ The design follows two ideas from Madhyamaka philosophy, each mapped to one comp
 - **Backprop-free planning.** Pin the current frame and the goal, sample 32 joint plans in one ODE solve, replay each plan forward with the same network to verify it, and execute. No CEM search, no test-time BPTT, and no hint of how many steps remain.
 
 <p align="center">
-  <img src="https://thrillcrazyer.github.io/images/BuddhaWM/fig3_framework.jpg" alt="Buddha WM during training and planning" width="92%">
+  <img src="https://thrillcrazyer.github.io/images/SunyaWM/framework.png" alt="SunyaWM during training and planning" width="92%">
 </p>
 
 ```text
@@ -54,7 +54,7 @@ Row A (Action): [ A_0    A_1    MASK   A_3    MASK   A_5 ]   ~ N(0, I) via Stand
 
 Zero-hint success rate (%), mean over 3 evaluation seeds (150 episodes per setting). In the zero-hint setting a planner sees only the current and goal images. Every baseline is retrained on the same datasets, leakage-free splits, and frame budgets.
 
-| Benchmark (offset / budget) | LeWM (CEM) | Fu's LeWAM Policy | Fu's LeWAM Plan | Hegde's LeWAM | DINOv2 UWM | DINOv2 Diffuser | **Buddha WM** |
+| Benchmark (offset / budget) | LeWM (CEM) | Fu's LeWAM Policy | Fu's LeWAM Plan | Hegde's LeWAM | DINOv2 UWM | DINOv2 Diffuser | **SunyaWM** |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | PushT (25 / 50) | 79.3 | 77.3 | 78.7 | 59.3 | 81.3 | 88.7 | **95.3** |
 | TwoRoom (25 / 50) | 84.0 | 94.7 | **100.0** | 94.0 | 98.0 | **100.0** | **100.0** |
@@ -65,13 +65,13 @@ Zero-hint success rate (%), mean over 3 evaluation seeds (150 episodes per setti
 | DrawerCleanup (50 / 100) | 6.7 | **58.7** | 35.3 | 14.7 | 41.3 | 50.7 | 47.3 |
 | **Mean over 7 settings** | 44.5 | 63.4 | 62.5 | 69.4 | 76.9 | 85.1 | **90.8** |
 
-With an oracle horizon hint, Buddha WM reaches 92.5% against 81.4% for Fu's LeWAM Plan.
+With an oracle horizon hint, SunyaWM reaches 92.5% against 81.4% for Fu's LeWAM Plan.
 
 <p align="center">
-  <img src="https://thrillcrazyer.github.io/images/BuddhaWM/fig_latent_plan.jpg" alt="Imagined versus executed latent plans for Buddha WM and LeWM on PushT" width="92%">
+  <img src="https://thrillcrazyer.github.io/images/SunyaWM/latent_plan.png" alt="Imagined versus executed latent plans for SunyaWM and LeWM on PushT" width="92%">
 </p>
 
-**Imagination vs. reality.** In open-loop PushT plans, LeWM's CEM ends farther from the goal than it imagined in 93% of plans (9.3× at the median), while Buddha WM reaches 0.92× of its imagined distance.
+**Imagination vs. reality.** In open-loop PushT plans, LeWM's CEM ends farther from the goal than it imagined in 93% of plans (9.3× at the median), while SunyaWM reaches 0.92× of its imagined distance.
 
 ---
 
@@ -79,8 +79,8 @@ With an oracle horizon hint, Buddha WM reaches 92.5% against 81.4% for Fu's LeWA
 
 
 ```bash
-git clone https://github.com/Thrillcrazyer/BuddhaWM.git
-cd BuddhaWM
+git clone https://github.com/Thrillcrazyer/SunyaWM.git
+cd SunyaWM
 
 sudo apt-get update && sudo apt-get install -y libegl1 libgl1 zstd   # headless MuJoCo rendering, dataset decompression
 
@@ -128,7 +128,7 @@ fetch lewam-puzzle  puzzle_expert.h5
 fetch lewam-drawer  drawer.h5
 ```
 
-Episodes used by the evaluation seeds (`42, 0, 1, 43, 44`) are excluded from training automatically, so no manual split is needed.
+Training excludes evaluation episodes. Datasets with a predefined validation split use it for evaluation. Otherwise, the split follows the benchmark seeds and goal offsets for each task.
 
 ---
 
@@ -139,7 +139,7 @@ One model is trained per environment with `train.py`.
 ```bash
 # 2-GPU DDP, global batch size 256 (paper recipe)
 uv run --no-sync torchrun --nproc_per_node=2 train.py \
-    --run_name buddhawm_pusht_bs256_s40000 \
+    --run_name sunyawm_pusht_bs256_s40000 \
     --task pusht \
     --max_steps 40000 \
     --batch_size 128 \
@@ -163,7 +163,7 @@ DrawerCleanup uses a longer grid and a smaller batch:
 
 ```bash
 uv run --no-sync torchrun --nproc_per_node=2 train.py \
-    --run_name buddhawm_drawer_T11_bs128_s25000 \
+    --run_name sunyawm_drawer_T11_bs128_s25000 \
     --task drawer \
     --num_steps 11 \
     --max_steps 25000 \
@@ -196,7 +196,7 @@ Evaluate a trained checkpoint with `eval/eval_benchmark.py`, run from the reposi
 ```bash
 uv run --no-sync python eval/eval_benchmark.py \
     --task pusht \
-    --ckpt runs/buddhawm_pusht_bs256_s40000/best.pt \
+    --ckpt runs/sunyawm_pusht_bs256_s40000/best.pt \
     --seeds 42,0,1 \
     --tags verify_n32_min_top4,verify_n32_dynslot_top4
 ```
@@ -229,9 +229,9 @@ This code builds on the following projects. We thank their authors for releasing
 ## Citation
 
 ```bibtex
-@article{park2026buddhawm,
-  title   = {Buddha WM: From Platonic Essence to Dependent Origination
-             in World-Action Models},
+@article{park2026sunyawm,
+  title   = {SunyaWM: Dissolving Platonic Forms into
+             Co-Arising State--Action Flow},
   author  = {Park, Taekhyun and Kim, Minseop and Sim, Sunghyun and Bae, Hyerim},
   year    = {2026}
 }

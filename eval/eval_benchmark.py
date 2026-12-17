@@ -1,8 +1,4 @@
-"""Unified Benchmark Evaluation Harness for BuddhaWM (PushT, TwoRoom, Reacher, Cube, Puzzle, DrawerCleanup).
-
-Evaluates any BuddhaWM checkpoint across all paper benchmark settings using the official
-`stable_worldmodel` environments, callables, and deterministic episode sampling protocols.
-"""
+"""Evaluate SunyaWM checkpoints on the six benchmark environments."""
 
 from __future__ import annotations
 
@@ -37,8 +33,8 @@ import stable_worldmodel.data.formats.hdf5  # noqa: F401
 import torch
 from torchvision.transforms import v2 as transforms
 
-from model import load_buddhawm_checkpoint
-from policy import BuddhaWMPolicy
+from model import load_sunyawm_checkpoint
+from policy import SunyaWMPolicy
 import wandb_utils as wb
 
 
@@ -218,7 +214,7 @@ def sample_eval_pairs(dataset, goal_offset: int, num_eval: int, seed: int):
     col_name = "episode_idx" if "episode_idx" in dataset.column_names else "ep_idx"
     row_eps = np.asarray(dataset.get_col_data(col_name), dtype=np.int64).reshape(-1)
     row_steps = np.asarray(dataset.get_col_data("step_idx"), dtype=np.int64).reshape(-1)
-    # O(N) vectorized equivalent of max(row_steps[row_eps == e]) + 1 (exact bit-for-bit match!)
+    # Compute each episode length from its largest step index.
     max_ep = int(row_eps.max())
     ep_max_step = np.full(max_ep + 1, -1, dtype=np.int64)
     np.maximum.at(ep_max_step, row_eps, row_steps)
@@ -232,7 +228,7 @@ def sample_eval_pairs(dataset, goal_offset: int, num_eval: int, seed: int):
 
 
 def get_mode_configs(suite: str, goal_offset: int) -> list[dict[str, Any]]:
-    # For long-horizon tasks (e.g. TwoRoom offset=100), fixed-slot / AR modes shine alongside dyn_slot
+    # Include fixed-slot and autoregressive planners for longer horizons.
     if suite == "fast":
         return [
             dict(tag="inpaint_rh5_dynslot_m8", mode="inpaint", receding_steps=5, ode_steps=10, num_samples=8, dynamic_goal_slot=True),
@@ -252,7 +248,7 @@ def get_mode_configs(suite: str, goal_offset: int) -> list[dict[str, Any]]:
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Unified Benchmark Evaluator for BuddhaWM")
+    p = argparse.ArgumentParser(description="Unified Benchmark Evaluator for SunyaWM")
     p.add_argument("--task", type=str, required=True, choices=list(BENCHMARK_SPECS.keys()))
     p.add_argument("--ckpt", type=str, required=True)
     p.add_argument("--seeds", type=str, default="42,43,44")
@@ -272,7 +268,7 @@ def main():
     if spec["env_module"]:
         importlib.import_module(spec["env_module"])
 
-    model, action_mean, action_std, ck = load_buddhawm_checkpoint(
+    model, action_mean, action_std, ck = load_sunyawm_checkpoint(
         args.ckpt, use_ema=not args.no_ema, device=args.device
     )
     print(
@@ -348,7 +344,7 @@ def main():
             torch.manual_seed(seed)
             np.random.seed(seed)
             eval_eps, eval_starts = sample_eval_pairs(dataset, spec["goal_offset"], args.num_eval, seed)
-            policy = BuddhaWMPolicy(
+            policy = SunyaWMPolicy(
                 model=model,
                 action_mean=action_mean,
                 action_std=action_std,

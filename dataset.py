@@ -1,4 +1,4 @@
-"""Fast PushT trajectory dataset with zero-leakage splits & 4-mode Joint World-Action Masking."""
+"""Episode splits, action normalization, and masked trajectories for SunyaWM."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def get_lewm_eval_episodes(
     num_eval: int = 50,
     goal_offset_steps: int = 25,
 ) -> np.ndarray:
-    """Reproduce the exact 50 episode IDs evaluated by le-wm/eval.py so we exclude them from training."""
+    """Return unique episode IDs from the sampled LeWM evaluation windows."""
     with h5py.File(h5_path, "r") as f:
         ep_idx = f["episode_idx"][:]
         step_idx = f["step_idx"][:]
@@ -36,12 +36,12 @@ def get_lewm_eval_episodes(
 
 
 def build_episode_splits(cfg: DataConfig) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return (train_episodes, val_episodes, lewm_eval_episodes) with ZERO overlap across all eval seeds."""
+    """Return training, validation, and evaluation IDs. Validation includes evaluation."""
     data_dir = Path(cfg.data_dir)
     meta = np.load(data_dir / cfg.meta_npz)
     num_episodes = len(meta["ep_len"])
 
-    # Exclude ALL official LeWAM/LeWM eval seeds (42, 0, 1) + legacy seeds (43, 44) -> 100% ZERO LEAKAGE!
+    # Reserve evaluation episodes across the benchmark and legacy seeds.
     eval_set = set()
     for eval_seed in (cfg.lewm_eval_seed, 0, 1, 43, 44):
         eps_s = get_lewm_eval_episodes(
@@ -81,13 +81,7 @@ def compute_action_stats(cfg: DataConfig, train_eps: np.ndarray) -> Tuple[np.nda
 
 
 class PushTJointMaskedDataset(Dataset):
-    """Memory-mapped PushT trajectory dataset producing symmetric (T World, T Action) grids
-    with 4-mode masking ("빵꾸 뚫기"):
-        mode 0: Goal-Conditioned Inpainting (W_0 + W_goal visible; intermediate W & all A masked)
-        mode 1: Forward World Dynamics      (W_0..W_c + all A visible; future W masked)
-        mode 2: Inverse Dynamics            (all W visible; all A masked)
-        mode 3: Random Arbitrary Holes      (random holes across BOTH W and A rows)
-    """
+    """Memory-mapped PushT windows with goal, forward, inverse, or random masking."""
 
     def __init__(
         self,
@@ -116,9 +110,9 @@ class PushTJointMaskedDataset(Dataset):
         self.pixels_path = str(data_dir / cfg.pixels_npy)
         self._pixels = None
 
-        self.T = cfg.num_steps          # 6
-        self.fs = cfg.frameskip         # 5
-        self.min_span = self.T * self.fs  # 30 steps for full unclamped T=6 action blocks
+        self.T = cfg.num_steps
+        self.fs = cfg.frameskip
+        self.min_span = self.T * self.fs  # Include the final action block after the last state.
 
         valid_ep = self.ep_len[self.episodes] > self.min_span + 1
         self.episodes = self.episodes[valid_ep]
@@ -163,7 +157,7 @@ class PushTJointMaskedDataset(Dataset):
             else:
                 mode = 3
 
-        # Decide whether to use variable-horizon goal-clamped trajectory (for flexible goal reaching to W_{T-1})
+        # Optionally repeat an earlier goal through the last frame.
         use_clamped = (mode == 0) and (self.fixed_mode is None) and (rng.random() < self.cfg.prob_clamped_goal)
 
         max_t0 = ep_l - self.min_span - 1
@@ -172,30 +166,30 @@ class PushTJointMaskedDataset(Dataset):
         pixels = self._get_pixels()
 
         if use_clamped:
-            # Sample variable goal distance G in [1, (T-1)*fs] = [1, 25], clamp state at G & zero actions after G
-            horizon = (T - 1) * fs  # 25
+            # Hold the state at step G and pad subsequent actions with zeros.
+            horizon = (T - 1) * fs
             G = int(rng.integers(1, horizon + 1))
             frame_steps = [min(k * fs, G) for k in range(T)]
             obs_imgs = np.stack(
                 [np.ascontiguousarray(pixels[ep_s + t0 + s].transpose(2, 0, 1)) for s in frame_steps],
                 axis=0,
-            )  # (T, 3, 224, 224)
+            )  # (T, 3, H, W)
 
             raw_acts = np.zeros((T * fs, 2), dtype=np.float32)
             raw_acts[:G] = self.actions[ep_s + t0 : ep_s + t0 + G]
             norm_acts = ((raw_acts - self.action_mean) / self.action_std).reshape(T, fs * 2)
 
-            # Masking: W_0 and W_{T-1} visible; W_1..W_{T-2} and A_0..A_{T-1} masked!
+            # Only the initial and final states are visible.
             w_mask = np.ones(T, dtype=bool)
             w_mask[0] = False
             w_mask[T - 1] = False
             a_mask = np.ones(T, dtype=bool)
         else:
-            # Pure real unclamped PushT physics trajectory of T frames & T action blocks
+            # Sample a full window without goal padding.
             obs_imgs = np.stack(
                 [np.ascontiguousarray(pixels[ep_s + t0 + k * fs].transpose(2, 0, 1)) for k in range(T)],
                 axis=0,
-            )  # (T, 3, 224, 224)
+            )  # (T, 3, H, W)
             raw_acts = self.actions[ep_s + t0 : ep_s + t0 + T * fs]  # (T*fs, 2)
             norm_acts = ((raw_acts - self.action_mean) / self.action_std).reshape(T, fs * 2)
 
@@ -219,7 +213,7 @@ class PushTJointMaskedDataset(Dataset):
                 w_mask[:] = False
                 a_mask[:] = True
             else:
-                # Arbitrary Random Holes ("빵꾸 뚫기") across BOTH W and A rows!
+                # Mask state and action slots independently.
                 p_w = float(rng.uniform(0.25, 0.75))
                 p_a = float(rng.uniform(0.25, 0.85))
                 w_mask = rng.random(T) < p_w
@@ -233,10 +227,10 @@ class PushTJointMaskedDataset(Dataset):
                     a_mask[int(rng.integers(0, T))] = True
 
         return {
-            "pixels": torch.from_numpy(obs_imgs),            # uint8 (T, 3, 224, 224)
-            "actions": torch.from_numpy(norm_acts),          # float32 (T, 10)
-            "w_mask": torch.from_numpy(w_mask),              # bool (T,) True = MASKED ("빵꾸")
-            "a_mask": torch.from_numpy(a_mask),              # bool (T,) True = MASKED ("빵꾸")
+            "pixels": torch.from_numpy(obs_imgs),            # uint8 (T, 3, H, W)
+            "actions": torch.from_numpy(norm_acts),          # float32 (T, fs * 2)
+            "w_mask": torch.from_numpy(w_mask),              # bool (T,), True for masked states
+            "a_mask": torch.from_numpy(a_mask),              # bool (T,), True for masked actions
             "mode_id": torch.tensor(mode, dtype=torch.long),
         }
 
@@ -247,7 +241,7 @@ def _has_pusht_mmap(cfg: DataConfig) -> bool:
 
 
 def build_task_episode_splits(cfg: DataConfig) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Zero-leakage (train_eps, val_eps, eval_eps) split for any benchmark task."""
+    """Hold validation and evaluation episodes out of the training split."""
     if cfg.task == "pusht" and _has_pusht_mmap(cfg):
         return build_episode_splits(cfg)
 
@@ -261,13 +255,13 @@ def build_task_episode_splits(cfg: DataConfig) -> Tuple[np.ndarray, np.ndarray, 
         is_val = f["is_val"][:] if "is_val" in f else None
 
     if is_val is not None:
-        # Official benchmark split (e.g. OCBench *-val shards): val episodes double as eval episodes
+        # Use the provided validation split for evaluation.
         val_eps = np.flatnonzero(is_val).astype(np.int64)
         return np.flatnonzero(~is_val).astype(np.int64), val_eps, val_eps
 
     num_episodes = len(ep_len)
     eval_set = set()
-    # Exclude ALL official eval seeds (42, 0, 1) + legacy seeds (43, 44) across all relevant goal offsets -> ZERO LEAKAGE!
+    # Collect evaluation episodes for every goal offset used by this task.
     for offset in spec["goal_offsets_exclude"]:
         max_start = ep_len - offset - 1
         valid_mask = (step_idx <= max_start[ep_idx]) & (max_start[ep_idx] >= 0)
@@ -316,13 +310,7 @@ def compute_task_action_stats(cfg: DataConfig, train_eps: np.ndarray) -> Tuple[n
 
 
 class H5EpisodePoolDataset(Dataset):
-    """High-throughput Blosc HDF5 trajectory dataset using an in-worker RAM Episode Pool.
-
-    Reads whole episodes from Blosc-compressed HDF5 (zero extra disk space) into a per-worker
-    ring buffer of `pool_size` episodes and draws `reuse_per_ep` random trajectories per episode
-    before refreshing that slot — achieving 100% GPU-bound speed (~15-25 it/s) with unbiased
-    multi-episode mixing across every minibatch.
-    """
+    """Sample windows from a per-worker pool of HDF5 episodes to reuse decompressed frames."""
 
     def __init__(
         self,
@@ -371,11 +359,11 @@ class H5EpisodePoolDataset(Dataset):
         )
         valid_ep = (self.ep_len[self.episodes] > self.min_span + 1) & (self.max_t0[self.episodes] >= 0)
         self.episodes = self.episodes[valid_ep]
-        ep_weights = (self.max_t0[self.episodes] // self.iv + 1).astype(np.float64)  # #starts on the obs grid
+        ep_weights = (self.max_t0[self.episodes] // self.iv + 1).astype(np.float64)  # Valid starts on the observation grid
         self.ep_cdf = np.cumsum(ep_weights / ep_weights.sum())
         self.ep_cdf[-1] = 1.0
 
-        # Lazy per-worker HDF5 handle & episode pool (never pickled across fork!)
+        # Open the file and populate the episode pool lazily in each worker.
         self._h5 = None
         self._pool_px = None
         self._pool_ep = None
@@ -391,7 +379,7 @@ class H5EpisodePoolDataset(Dataset):
         f = self._get_h5()
         s = int(self.obs_off[ep_id])
         l = int(self.obs_len[ep_id])
-        # Contiguous slice decompresses only 1-3 Blosc chunks for the entire episode
+        # Read the full episode in one contiguous slice.
         return np.asarray(f["pixels"][s : s + l], dtype=np.uint8)
 
     def _sample_ep_id(self, rng: np.random.Generator) -> int:
@@ -518,7 +506,7 @@ class H5EpisodePoolDataset(Dataset):
                     a_mask[int(rng.integers(0, T))] = True
 
         return {
-            "pixels": torch.from_numpy(obs_imgs),            # uint8 (T, 3, 224, 224)
+            "pixels": torch.from_numpy(obs_imgs),            # uint8 (T, 3, H, W)
             "actions": torch.from_numpy(norm_acts),          # float32 (T, fs*A)
             "w_mask": torch.from_numpy(w_mask),              # bool (T,)
             "a_mask": torch.from_numpy(a_mask),              # bool (T,)

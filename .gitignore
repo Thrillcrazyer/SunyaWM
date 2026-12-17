@@ -1,11 +1,5 @@
-# ==============================================================================
-# Buddha WM — .gitignore
-# Excludes experimental data, checkpoints, logs, third-party reference repos,
-# and paper manuscripts/drafts so only clean release code is committed.
-# ==============================================================================
-
-# --- Papers, manuscripts & internal reports ---
-buddha_wm_icml/
+# Papers, manuscripts & internal reports
+sunya_wm_icml/
 paper/
 ANALYSIS_REPORT.md
 *.pdf
@@ -18,11 +12,11 @@ ANALYSIS_REPORT.md
 *.synctex.gz
 *.toc
 
-# --- Third-party reference codebases & baselines ---
+# Third-party reference codebases & baselines
 reference/
 third_party/
 
-# --- Experimental runs, checkpoints, logs & outputs ---
+# Experimental runs, checkpoints, logs & outputs
 runs/
 saved_best_94p7/
 analysis/
@@ -31,14 +25,14 @@ outputs/
 wandb_logs/
 wandb/
 
-# --- Datasets & storage directories ---
+# Datasets & storage directories
 data/
 data_ext/
 datasets/
 checkpoints/
 swm_home/
 
-# --- Model weights, data & media artifacts ---
+# Model weights, data & media artifacts
 *.pt
 *.pth
 *.ckpt
@@ -61,7 +55,7 @@ swm_home/
 *.tmp
 *.bak
 
-# --- Python & virtual environments ---
+# Python & virtual environments
 __pycache__/
 *.py[cod]
 *$py.class
@@ -78,7 +72,7 @@ venvs/
 .mypy_cache/
 .ruff_cache/
 
-# --- OS & IDE files ---
+# OS & IDE files
 .DS_Store
 Thumbs.db
 .vscode/

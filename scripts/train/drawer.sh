@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Train Buddha WM on DexMimicGen DrawerCleanup (25k steps, global batch 128, T=11).
+# Train SunyaWM on DexMimicGen DrawerCleanup (25k steps, global batch 128, T=11).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -23,7 +23,7 @@ fi
 
 CMD=(
     train.py
-    --run_name "${RUN_NAME:-buddhawm_drawer_T11_bs128_s25000}"
+    --run_name "${RUN_NAME:-sunyawm_drawer_T11_bs128_s25000}"
     --task drawer
     --num_steps 11
     --max_steps 25000

@@ -1,1 +1,1 @@
-"""Evaluation harnesses for Buddha WM."""
+"""Evaluation harnesses for SunyaWM."""

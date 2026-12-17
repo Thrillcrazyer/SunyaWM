@@ -1,10 +1,7 @@
-"""Evaluation policies for BuddhaWM (Mamba-3 RoPE Joint Masked World-Action Diffusion).
+"""SunyaWM planning policies.
 
-Supports 4 distinct inference paradigms using the EXACT SAME trained model:
-  1. `inpaint`: Direct parallel Joint Diffusion Inpainting of [W_1..W_4, A_0..A_4] from (W_0, W_goal).
-  2. `verify`:  Best-of-N Joint Inpainting + Forward World-Model Verification (pick lowest ||W_fwd - W_goal||^2).
-  3. `steer`:   LeWAM-style Diffusion Steering (Adam gradient optimization directly over initial noise eps!).
-  4. `cem`:     Pure CEM planning over the Forward World-Model head (direct apples-to-apples ablation with LeWM!).
+The planners share one model for goal-conditioned inpainting and forward
+prediction. They differ in how they generate, refine, and rank candidates.
 """
 
 from __future__ import annotations
@@ -17,18 +14,18 @@ import stable_worldmodel as swm
 import torch
 from einops import rearrange, reduce, repeat
 
-from model import BuddhaWM
+from model import SunyaWM
 
 
-class BuddhaWMPolicy(swm.policy.BasePolicy):
+class SunyaWMPolicy(swm.policy.BasePolicy):
     def __init__(
         self,
-        model: BuddhaWM,
+        model: SunyaWM,
         action_mean: np.ndarray,
         action_std: np.ndarray,
         transform: dict[str, Callable[[torch.Tensor], torch.Tensor]],
-        mode: str = "verify",           # "inpaint" | "verify" | "steer" | "cem"
-        receding_steps: int = 5,        # Env steps executed per plan (2, 5, or 25)
+        mode: str = "verify",
+        receding_steps: int = 5,        # Environment steps to execute before replanning
         ode_steps: int = 10,            # Flow steps for joint inpainting
         fwd_steps: int = 4,             # Flow steps for forward dynamics verification
         num_samples: int = 32,          # N parallel samples for verify / steer / cem
@@ -36,23 +33,23 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
         steer_lr: float = 0.2,
         cem_iters: int = 20,            # CEM iterations (mode="cem")
         cem_topk: int = 30,
-        cost_mode: str = "min",         # "min" over W_1..W_5 or "last" (W_5)
-        dynamic_goal_slot: bool = False,# Place W_goal at k_goal = clip(ceil((goal_offset - step)/5), 1, T-1)
+        cost_mode: str = "min",         # Score the closest, final, or specified goal slot.
+        dynamic_goal_slot: bool = False,  # Use the remaining horizon to choose a goal slot.
         goal_offset_steps: int = 25,
         elite_k: int = 1,               # Average top-k verified candidates (or all N for inpaint ensemble)
         warm_start_t: float = 0.45,     # Partial noise level t_start in (0, 1) for AR warm-start correction
         refine_rounds: int = 1,         # Number of predictor-corrector refinement rounds (mode="ar_refine")
         refine_t: float = 0.5,          # Re-noising level for iterative correction rounds
         refine_steps: int = 5,          # ODE steps per correction round
-        samples_per_slot: int = 8,      # Candidates per slot k=1..5 for zero-hint mode="auto_slot"
+        samples_per_slot: int = 8,      # Candidates per goal slot in auto_slot mode
         use_history: bool = False,      # Condition slot 0 on real previous (W_{t-1}, A_{t-1}) when available
-        open_loop: bool = False,        # If True, plan once at t=0 and execute 25 steps blind
+        open_loop: bool = False,        # Execute the full plan without replanning.
         device: str = "cuda",
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         assert mode in {"inpaint", "verify", "unranked", "steer", "cem", "ar_warmstart", "ar_refine", "auto_slot", "ar_pyramid"}
-        self.type = f"buddhawm_{mode}"
+        self.type = f"sunyawm_{mode}"
         self.model = model
         self.action_mean = np.asarray(action_mean, dtype=np.float32)
         self.action_std = np.asarray(action_std, dtype=np.float32)
@@ -109,7 +106,7 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
     def _extract_img(x: torch.Tensor) -> torch.Tensor:
         return x[:, -1] if x.ndim == 5 else x
 
-    # ------------------------------------------------------------------ einops helpers
+    # einops helpers
 
     @staticmethod
     def _tile(x: torch.Tensor, S: int) -> torch.Tensor:
@@ -128,13 +125,13 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
         x_bs = rearrange(x, "(b s) t d -> b s t d", b=costs.size(0))
         return self._gather_samples(x_bs, top_idx).mean(dim=1)
 
-    # ------------------------------------------------------------------ problem / cost
+    # problem / cost
 
     def _denorm_actions(self, a_norm: torch.Tensor) -> np.ndarray:
-        """Convert standardized (B, T, 10) -> raw continuous (B, (T-1)*fs, 2)."""
+        """Unpack standardized action blocks into environment steps and restore their units."""
         T = self.model.cfg.num_steps
-        # First T-1 blocks (5 blocks = 25 steps) bridge W_0 -> W_5;  a_raw = a_norm * std + mean
-        a_np = a_norm[:, : T - 1].detach().float().cpu().numpy()  # (B, 5, 10)
+        # The first T-1 blocks connect the initial and final states.
+        a_np = a_norm[:, : T - 1].detach().float().cpu().numpy()  # (B, T-1, D_a)
         a_np = rearrange(a_np, "b t (f c) -> b (t f) c", c=self.model.cfg.raw_action_dim)
         return a_np * self.action_std + self.action_mean
 
@@ -194,7 +191,7 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
         rem = max(fs, self.goal_offset_steps - self._step_cnt[env_i])
         return min(T - 1, max(1, (rem + fs - 1) // fs))
 
-    # ------------------------------------------------------------------ planning
+    # planning
 
     def _plan_batch(self, obs_imgs: torch.Tensor, goal_imgs: torch.Tensor, env_indices: list[int]) -> np.ndarray:
         B = obs_imgs.size(0)
@@ -247,10 +244,7 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
             return self._denorm_actions(a_best)
 
         elif self.mode == "auto_slot":
-            # ZERO-HINT Automatic Goal-Slot Discovery:
-            # Evaluates ALL candidate goal horizons k in {1..T-1} simultaneously in ONE batched pass,
-            # verifies every plan through the Forward World Model, picks the best horizon k* per env,
-            # and averages the top `elite_k` plans WITHIN that winning horizon k*!
+            # Verify all goal slots in one batch and select a horizon per environment.
             # Samples are laid out as (b k m): env b, goal slot k, candidate m.
             M = max(1, self.samples_per_slot)
             fs = self.model.cfg.frameskip
@@ -263,17 +257,17 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
 
             with torch.no_grad(), autocast():
                 if can_use_hist:
-                    # Slot 0 = W_{t-1}, A_0 = A_{t-1}; Slot 1 = W_cur; candidate goals at k in {2, 3, 4, 5}
-                    slots = torch.arange(2, T, device=dev)  # horizons 1..4 blocks ahead
+                    # Use slot 0 for history and slot 1 for the current state.
+                    slots = torch.arange(2, T, device=dev)
                     S = len(slots) * M
                     hw = torch.stack([self._hist_w[i] for i in env_indices], dim=0).to(dev, dtype=w_cur.dtype)
-                    ha_np = np.stack([np.stack(self._hist_a_buf[i], axis=0) for i in env_indices], axis=0)  # (B, 5, 2)
+                    ha_np = np.stack([np.stack(self._hist_a_buf[i], axis=0) for i in env_indices], axis=0)  # (B, frameskip, raw_action_dim)
                     ha_norm = rearrange((ha_np - self.action_mean) / self.action_std, "b f c -> b (f c)")
                     ha = torch.from_numpy(ha_norm).to(dev, dtype=w_cur.dtype)
 
                     w_c_rep, w_g_rep = self._tile(w_cur, S), self._tile(w_goal, S)
                     hw_rep, ha_rep = self._tile(hw, S), self._tile(ha, S)
-                    k_vals = repeat(slots, "k -> (b k m)", b=B, m=M)  # (BS,) in {2..5}
+                    k_vals = repeat(slots, "k -> (b k m)", b=B, m=M)  # (BS,)
 
                     w_cond, a_cond, w_mask, a_mask = self._goal_problem(hw_rep, w_g_rep, k_vals)
                     w_cond[:, 1] = w_c_rep
@@ -282,16 +276,16 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
                     a_mask[:, 0] = False
 
                     _, a_cand = self.model.sample_inpaint(w_cond, a_cond, w_mask, a_mask, num_steps=self.ode_steps)
-                    # Forward verify conditioned on [W_{t-1}, W_cur] and candidate actions [A_{t-1}, A_1..A_5]
+                    # Verify candidates using both observed states and the previous action block.
                     w_init2 = rearrange([hw_rep, w_c_rep], "c n d -> n c d")  # (BS, 2, D_w)
                     w_fwd = self.model.predict_forward_states(w_init2, a_cand, num_steps=self.fwd_steps)
-                    # Execute from action index 1 (shift left by 1 so _denorm_actions returns A_1..A_5!)
+                    # Skip the action block that has already been executed.
                     a_cand_out = torch.cat([a_cand[:, 1:], torch.zeros_like(a_cand[:, :1])], dim=1)
                 else:
-                    slots = torch.arange(1, T, device=dev)  # k = 1, 2, 3, 4, 5
+                    slots = torch.arange(1, T, device=dev)
                     S = len(slots) * M
                     w_c_rep, w_g_rep = self._tile(w_cur, S), self._tile(w_goal, S)
-                    k_vals = repeat(slots, "k -> (b k m)", b=B, m=M)  # (BS,) in {1..5}
+                    k_vals = repeat(slots, "k -> (b k m)", b=B, m=M)  # (BS,)
 
                     problem = self._goal_problem(w_c_rep, w_g_rep, k_vals)
                     _, a_cand = self.model.sample_inpaint(*problem, num_steps=self.ode_steps)
@@ -309,7 +303,7 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
                 best_k = top_vals.mean(dim=2).argmin(dim=1)                    # (B,)
                 self.chosen_slots_log.append((best_k + slot_offset).detach().cpu().tolist())
 
-                # Gather winning slot's top-k_el actions and average ONLY within that winning horizon!
+                # Average the best actions within the selected horizon.
                 a_grid = rearrange(a_cand_out, "(b k m) t d -> b k m t d", b=B, m=M)
                 b_idx = torch.arange(B, device=dev)
                 win_a = a_grid[b_idx, best_k]  # (B, M, T, D_a)
@@ -326,7 +320,7 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
             return self._denorm_actions(a_best)
 
         elif self.mode == "ar_pyramid":
-            # Diffusion-Forcing AR Pyramid Schedule + Forward Verification (Top-K Elite)!
+            # Denoise earlier slots first, then verify the candidates.
             S = max(1, self.num_samples)
             with torch.no_grad(), autocast():
                 w_c_rep, w_g_rep, k_rep = self._tile(w_cur, S), self._tile(w_goal, S), self._tile(k_slots_t, S)
@@ -341,9 +335,7 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
             return self._denorm_actions(a_best)
 
         elif self.mode in {"ar_warmstart", "ar_refine"}:
-            # AR Diffusion Generation + Iterative Correction ("보정식"):
-            # - ar_warmstart: shifts previous plan by 1 block and refines from partial noise t=warm_start_t -> 1.0
-            # - ar_refine:    additionally runs R rounds of (Forward World Check -> Re-noise -> Correct) inside planning!
+            # Warm-start from the previous plan, optionally refining verified candidates.
             S = max(1, self.num_samples)
             with torch.no_grad(), autocast():
                 w_c_rep, w_g_rep, k_rep = self._tile(w_cur, S), self._tile(w_goal, S), self._tile(k_slots_t, S)
@@ -355,7 +347,7 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
                 if has_prev and self.warm_start_t > 0.0:
                     pw = torch.stack([self._prev_w_plan[i] for i in env_indices]).to(device=dev, dtype=w_cur.dtype)  # (B, T, D_w)
                     pa = torch.stack([self._prev_a_plan[i] for i in env_indices]).to(device=dev, dtype=w_cur.dtype)  # (B, T, D_a)
-                    # Shift left by 1 block; repeat goal state & zero-like tail for the newly revealed tail slot
+                    # Shift by one block and append the goal and a zero action block.
                     w_guess = torch.cat([pw[:, 1:], rearrange(w_goal, "b d -> b 1 d")], dim=1)
                     a_guess = torch.cat([pa[:, 1:], torch.zeros_like(pa[:, :1])], dim=1)
                     w_cand, a_cand = self.model.sample_inpaint(
@@ -368,11 +360,10 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
                 else:
                     w_cand, a_cand = self.model.sample_inpaint(*problem, num_steps=self.ode_steps)
 
-                # Forward physics check
+                # Predict states under each candidate action sequence.
                 w_fwd = self.model.predict_forward_states(w_c_init, a_cand, num_steps=self.fwd_steps)
 
-                # Iterative Predictor-Corrector rounds (ar_refine):
-                # Feed the physically simulated W_fwd + elite-anchored actions back with partial noise to CORRECT!
+                # Refine the best plans by adding noise and denoising again.
                 if self.mode == "ar_refine" and self.refine_rounds > 0:
                     for _ in range(self.refine_rounds):
                         c_r = self._plan_costs(w_fwd, w_g_rep, k_rep, B)
@@ -381,7 +372,7 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
                         e_idx = c_r.topk(half, dim=1, largest=False).indices  # (B, half)
                         wf_e = self._gather_samples(rearrange(w_fwd, "(b s) t d -> b s t d", b=B), e_idx)
                         ac_e = self._gather_samples(rearrange(a_cand, "(b s) t d -> b s t d", b=B), e_idx)
-                        # Tile elites back to S candidates (2 noisy refinements per elite!)
+                        # Replicate elites to fill the candidate batch.
                         rep_factor = (S + half - 1) // half
                         w_seed = repeat(wf_e, "b e t d -> b (r e) t d", r=rep_factor)[:, :S]
                         a_seed = repeat(ac_e, "b e t d -> b (r e) t d", r=rep_factor)[:, :S]
@@ -409,7 +400,7 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
             return self._denorm_actions(a_best)
 
         elif self.mode == "steer":
-            # LeWAM-style Diffusion Steering: optimize initial noise (eps_w, eps_a) via gradients!
+            # Optimize the initial noise through the forward model.
             #   min_eps  cost(F(W_0, A(eps)), W_goal) + 0.01 * (||eps_a||^2 + 0.1 ||eps_w||^2)
             S = self.num_samples
             BS = B * S
@@ -432,7 +423,7 @@ class BuddhaWMPolicy(swm.policy.BasePolicy):
                         w_c_init, a_cand, num_steps=max(2, self.fwd_steps // 2)
                     )
                     costs = self._goal_cost(w_fwd, w_g_rep)
-                    # Mild prior regularization keeping noise on-manifold
+                    # Penalize large deviations in the initial noise.
                     reg = 0.01 * (
                         reduce(eps_a.pow(2), "n t d -> n", "mean") + 0.1 * reduce(eps_w.pow(2), "n t d -> n", "mean")
                     )

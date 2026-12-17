@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Train Buddha WM on all six paper environments.
+# Train SunyaWM on all six paper environments.
 # Usage:
 #   bash scripts/train_all.sh
 #   TASKS="pusht tworoom" bash scripts/train_all.sh
@@ -11,7 +11,7 @@ TASKS="${TASKS:-pusht tworoom reacher cube puzzle drawer}"
 
 for task in ${TASKS}; do
     echo "============================================================"
-    echo "Training Buddha WM: ${task}"
+    echo "Training SunyaWM: ${task}"
     echo "============================================================"
     bash "${SCRIPT_DIR}/train/${task}.sh" "$@"
 done
