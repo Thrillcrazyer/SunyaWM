@@ -6,7 +6,7 @@
 
 <sup>1</sup>Department of Data Science, Pusan National University &nbsp; <sup>2</sup>Department of Industrial Engineering, Pusan National University &nbsp; <sup>3</sup>Department of AI Convergence Engineering, Changwon National University &nbsp; <sup>†</sup>Corresponding author
 
-[![Paper](https://img.shields.io/badge/Paper-arXiv-red)](https://arxiv.org/abs/2605.11011)
+[![Paper](https://img.shields.io/badge/Paper-arXiv:2612.38982-b31b1b)](https://arxiv.org/abs/2612.38982)
 [![Project Page](https://img.shields.io/badge/Project-Page-1f6feb)](https://thrillcrazyer.github.io/SunyaWM)
 [![Huggingface](https://img.shields.io/badge/HuggingFace-Model-orange?logo=huggingface)](https://huggingface.co/Thrillcrazyer/SunyaWM)
 
@@ -229,10 +229,13 @@ This code builds on the following projects. We thank their authors for releasing
 ## Citation
 
 ```bibtex
-@article{park2026sunyawm,
-  title   = {SunyaWM: Dissolving Platonic Forms into
-             Co-Arising State--Action Flow},
-  author  = {Park, Taekhyun and Kim, Minseop and Sim, Sunghyun and Bae, Hyerim},
-  year    = {2026}
+@misc{park2026sunyawm,
+  title         = {SunyaWM: Dissolving Platonic Forms into Co-Arising State-Action Flow},
+  author        = {Park, Taekhyun and Kim, Minseop and Sim, Sunghyun and Bae, Hyerim},
+  year          = {2026},
+  eprint        = {2612.38982},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CV},
+  url           = {https://arxiv.org/abs/2612.38982}
 }
 ```
